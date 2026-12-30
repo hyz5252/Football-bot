@@ -7,10 +7,12 @@
   ANTHROPIC_API_KEY  необязательно: перевод и пересказ на русском
 Запуск:     python football_bot.py
 """
+import base64
 import difflib
 import html
 import json
 import os
+import random
 import re
 import time
 from datetime import datetime
@@ -22,7 +24,7 @@ import requests
 from bs4 import BeautifulSoup
 
 # Публичные каналы-источники: только имя, без @
-TG_CHANNELS = []
+TG_CHANNELS = ["myachPRO", "matchpremier", "zhfootballll", "myachrus", "GOAL24Main"]
 RSS_FEEDS = [
     "https://www.championat.com/rss/news/football/",
     "https://www.sports.ru/rss/rubric.xml?s=208",
@@ -102,9 +104,13 @@ def rewrite(item):
             "model": "claude-haiku-5-5",
             "max_tokens": 600,
             "messages": [{"role": "user", "content":
-                "Перескажи футбольную новость на русском своими словами. "
+                "Ты ведёшь футбольный канал. Напиши свой пост по фактам из новости: "
+                "живо, по-болельщицки, с новым заголовком и другим порядком мыслей. "
+                "Не копируй фразы оригинала (имена и цифры сохраняй точно). "
                 "Первая строка: заголовок, дальше 2-3 предложения. Без разметки, "
-                "без рекламы, ничего не выдумывай.\n\n"
+                "без упоминаний других каналов, ничего не выдумывай. "
+                "Если это реклама, ставки, розыгрыш, опрос или не новость, "
+                "ответь одним словом SKIP.\n\n"
                 f"{item['title']}\n{item['text']}"}],
         },
         timeout=60,
@@ -113,6 +119,81 @@ def rewrite(item):
     out = "".join(b.get("text", "") for b in r.json()["content"]).strip()
     title, _, body = out.partition("\n")
     return title, body.strip()
+
+
+def has_watermark(image):
+    """True, якщо на фото є водяний знак каналу або сторінки (перевіряє Claude)."""
+    r = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"},
+        json={
+            "model": "claude-haiku-5-5",
+            "max_tokens": 300,
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/jpeg",
+                    "data": base64.b64encode(image).decode()}},
+                {"type": "text", "text":
+                    "Есть ли на картинке водяной знак, логотип, название или @ник "
+                    "телеграм-канала, паблика или блога? Проверь углы и центр, "
+                    "включая полупрозрачные надписи. Эмблемы клубов, реклама на "
+                    "форме и стадионе не считаются. Ответь одним словом: YES или NO."},
+            ]}],
+        },
+        timeout=60,
+    )
+    r.raise_for_status()
+    out = "".join(b.get("text", "") for b in r.json()["content"])
+    # все, крім чіткого NO, вважаємо водяним знаком
+    return not out.strip().upper().startswith("NO")
+
+
+def find_photo(title, body):
+    """Шукає вільне фото на Wikimedia Commons. Тільки CC0 і суспільне надбання: підпис не потрібен."""
+    r = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"},
+        json={
+            "model": "claude-haiku-5-5",
+            "max_tokens": 300,
+            "messages": [{"role": "user", "content":
+                "Кто главный герой новости: футболист, тренер или клуб? Ответь только "
+                "его именем по-английски, как в Википедии. Если такого нет, ответь "
+                f"NONE.\n\n{title}\n{body}"}],
+        },
+        timeout=60,
+    )
+    r.raise_for_status()
+    name = "".join(b.get("text", "") for b in r.json()["content"]).strip()
+    if not name or name.upper() == "NONE":
+        return None
+    agent = {"User-Agent": "FootballNewsBot/1.0 (https://t.me/futlluck)"}
+    r = requests.get(
+        "https://commons.wikimedia.org/w/api.php",
+        params={"action": "query", "format": "json", "generator": "search",
+                "gsrsearch": f'"{name}" filetype:bitmap', "gsrnamespace": 6,
+                "gsrlimit": 50, "prop": "imageinfo",
+                "iiprop": "url|mime|extmetadata", "iiurlwidth": 1280},
+        headers=agent, timeout=30,
+    )
+    r.raise_for_status()
+    pages = r.json().get("query", {}).get("pages", {}).values()
+    found = [p["imageinfo"][0] for p in pages if p.get("imageinfo")]
+    found = [i for i in found if i.get("mime") == "image/jpeg"]
+    checked = 0
+    for info in random.sample(found, len(found)):
+        meta = info.get("extmetadata", {})
+        license_name = meta.get("LicenseShortName", {}).get("value", "")
+        if not license_name.startswith(("CC0", "Public domain")):
+            continue
+        if checked == 3:  # не більше трьох перевірок на новину
+            break
+        checked += 1
+        photo = requests.get(info["thumburl"], headers=agent, timeout=60)
+        if not photo.ok or has_watermark(photo.content):
+            continue
+        return photo.content
+    return None
 
 
 # емодзі за темою: перевіряється заголовок, перший збіг перемагає
@@ -128,22 +209,35 @@ def emoji_for(title):
 
 
 def publish(item):
+    from_tg = item["link"].startswith("https://t.me/")
     title, body = rewrite(item)
+    if title.strip() == "SKIP":
+        return False
     caption = (f"{emoji_for(title)} <b>{html.escape(title[:200])}</b>\n\n"
                f"{html.escape(body[:600])}\n\n"
                f'<a href="{html.escape(item["link"])}">Источник</a>')
-    kind = "video" if item.get("video") else "photo"
-    media = requests.get(item[kind], headers=UA, timeout=120)
-    media.raise_for_status()
-    if kind == "video" and len(media.content) > 50 * 1024 * 1024:
+    # відео з тг не беремо: водяний знак у ньому перевірити не можемо
+    kind = "video" if item.get("video") and not from_tg else "photo"
+    content = None
+    if item.get(kind):
+        media = requests.get(item[kind], headers=UA, timeout=120)
+        media.raise_for_status()
+        content = media.content
+    if kind == "video" and len(content) > 50 * 1024 * 1024:
         print("Видео больше 50 МБ, пропущено:", item["link"])
         return False
+    if from_tg and (content is None or has_watermark(content)):
+        replacement = find_photo(title, body)
+        if not replacement:
+            print("Немає фото для заміни, пропущено:", item["link"])
+            return False
+        content = replacement
     name = "news.mp4" if kind == "video" else "news.jpg"
     method = "sendVideo" if kind == "video" else "sendPhoto"
     r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
                       data={"chat_id": CHANNEL_ID, "caption": caption,
                             "parse_mode": "HTML"},
-                      files={kind: (name, media.content)}, timeout=300)
+                      files={kind: (name, content)}, timeout=300)
     if not r.ok:
         raise RuntimeError(r.text)
     return True
@@ -152,7 +246,8 @@ def publish(item):
 def run_once():
     first = not STATE.exists()
     state = {"ids": [], "titles": []} if first else json.loads(STATE.read_text("utf-8"))
-    sources = [(from_telegram, c) for c in TG_CHANNELS] + [(from_rss, u) for u in RSS_FEEDS]
+    # без ключа посты из тг не берём, чтобы не копировать их дословно
+    sources = [(from_telegram, c) for c in TG_CHANNELS if AI_KEY] + [(from_rss, u) for u in RSS_FEEDS]
     sent = 0
     now = datetime.now(TZ)
     today = now.strftime("%Y-%m-%d")

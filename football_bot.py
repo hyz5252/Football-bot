@@ -209,7 +209,7 @@ def publish(item):
     if kind == "video" and len(content) > 50 * 1024 * 1024:
         print("Видео больше 50 МБ, пропущено:", item["link"])
         return False
-        if kind == "photo" and AI_KEY and (content is None or has_watermark(content)):
+    if kind == "photo" and AI_KEY and (content is None or has_watermark(content)):
         replacement = find_photo(title, body)
         if not replacement:
             print("Немає фото для заміни, пропущено:", item["link"])

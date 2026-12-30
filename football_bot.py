@@ -32,14 +32,22 @@ RSS_FEEDS = [
     "https://www.sports.ru/rss/rubric.xml?s=208",
 ]
 TZ = ZoneInfo("Europe/Kyiv")
-NIGHT_FROM, NIGHT_TO = 23, 8   # ночью только главные новости
+NIGHT_FROM, NIGHT_TO = 24, 8   # пости до 00:00, далі лише головні новини
 INTERVAL = 600      # проверка каждые 10 минут
 PER_DAY = 5         # обычный день
 PER_BIG_DAY = 12    # день больших матчей
 BIG_DAYS = []       # даты вручную, например ["2027-06-05"]
 EXTRA_URGENT = 3    # сверх лимита для главных новостей
-URGENT = ["чемпион мира", "чемпионом мира", "выиграл лигу чемпионов", "золотой мяч",
-          "завершил карьеру", "отправлен в отставку"]
+# важливі новини (регулярні вирази, шукаються в тексті малими літерами)
+URGENT = re.compile("|".join([
+    r"\b(?:чм|че|зм|лч|ле|лк|лн)\b",   # скорочення лише окремими словами
+    r"\bлиг(?:а|и|е|у|ой|ою) (?:чемпионов|европы|наций|конференций)\b",
+    r"\bчемпион(?:ат\w*|ы|а|у|ом|ов|е)? (?:мира|европы)\b",
+    r"\bзолот(?:ой|ого|ому|ым|ом) мяч(?:а|у|ом|е)?\b",
+    r"\bевро[- ]?20\d\d\b",
+    r"\bзаверш\w+ карьеру\b",
+    r"\b(?:отправ\w+ в отставку|уволен\w*)\b",
+]))
 GAP = 2 * 3600      # пауза между обычными постами
 BIG_GAP = 30 * 60   # пауза в большой день
 STATE = Path(__file__).with_name("state.json")
@@ -494,7 +502,7 @@ def run_once():
             duplicate = any(difflib.SequenceMatcher(None, title, t).ratio() > 0.65
                             for t in state["titles"])
             if not first and not duplicate:
-                urgent = any(w in item["text"].lower() or w in title for w in URGENT)
+                urgent = bool(URGENT.search(f'{title}\n{item["text"].lower()}'))
                 cap = limit + (EXTRA_URGENT if urgent else 0)
                 too_soon = time.time() - state.get("last", 0) < gap
                 quiet = night and not (urgent or big)

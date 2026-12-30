@@ -215,7 +215,7 @@ def publish(item):
         return False
     caption = (f"{emoji_for(title)} <b>{html.escape(title[:200])}</b>\n\n"
                f"{html.escape(body[:600])}\n\n"
-               f'<a href="{html.escape(item["link"])}">Источник</a>')
+               f'<a href="https://t.me/futlluck">Футбол Навсегда ⚽</a>')
     # відео з тг не беремо: водяний знак у ньому перевірити не можемо
     kind = "video" if item.get("video") and not from_tg else "photo"
     content = None

@@ -512,7 +512,7 @@ def todays_matches(now):
                     continue
                 teams = {c["homeAway"]: c["team"]["displayName"]
                          for c in event["competitions"][0]["competitors"]}
-                found.append((league, start, teams["home"], teams["away"]))
+                found.append((league, start, club(teams["home"]), club(teams["away"])))
         except Exception as err:
             complete = False
             print("Розклад недоступний:", slug, err)
@@ -662,6 +662,194 @@ def extras(state, now):
     save_state(state)
 
 
+# Голи по ходу матчу: тільки дані ESPN, без ШІ, тому вигадати рахунок чи автора нікому.
+# Пости про матчі цих команд (щоб канал не засипало). Додавайте або прибирайте рядки.
+TOP_TEAMS = {
+    "Real Madrid": "Реал Мадрид", "Barcelona": "Барселона", "Atlético Madrid": "Атлетико",
+    "Manchester City": "Манчестер Сити", "Manchester United": "Манчестер Юнайтед",
+    "Liverpool": "Ливерпуль", "Arsenal": "Арсенал", "Chelsea": "Челси",
+    "Tottenham Hotspur": "Тоттенхэм", "Bayern Munich": "Бавария",
+    "Borussia Dortmund": "Боруссия Дортмунд", "Paris Saint-Germain": "ПСЖ",
+    "Juventus": "Ювентус", "Internazionale": "Интер", "AC Milan": "Милан", "Napoli": "Наполи",
+}
+# інші клуби: лише назви російською
+OTHER_CLUBS = {
+    "AFC Bournemouth": "Борнмут", "Aston Villa": "Астон Вилла", "Brentford": "Брентфорд",
+    "Brighton & Hove Albion": "Брайтон", "Coventry City": "Ковентри",
+    "Crystal Palace": "Кристал Пэлас", "Everton": "Эвертон", "Fulham": "Фулхэм",
+    "Hull City": "Халл Сити", "Ipswich Town": "Ипсвич", "Leeds United": "Лидс",
+    "Newcastle United": "Ньюкасл", "Nottingham Forest": "Ноттингем Форест",
+    "Sunderland": "Сандерленд", "Athletic Club": "Атлетик Бильбао", "Real Betis": "Бетис",
+    "Real Sociedad": "Реал Сосьедад", "Villarreal": "Вильярреал", "Valencia": "Валенсия",
+    "Sevilla": "Севилья", "Celta Vigo": "Сельта", "Osasuna": "Осасуна", "Getafe": "Хетафе",
+    "Rayo Vallecano": "Райо Вальекано", "Alavés": "Алавес", "Espanyol": "Эспаньол",
+    "Elche": "Эльче", "Levante": "Леванте", "Racing Santander": "Расинг",
+    "Deportivo La Coruña": "Депортиво", "Málaga": "Малага", "Mallorca": "Мальорка",
+    "Girona": "Жирона", "AS Roma": "Рома", "Lazio": "Лацио", "Atalanta": "Аталанта",
+    "Fiorentina": "Фиорентина", "Bologna": "Болонья", "Torino": "Торино", "Udinese": "Удинезе",
+    "Genoa": "Дженоа", "Como": "Комо", "Parma": "Парма", "Cagliari": "Кальяри",
+    "Lecce": "Лечче", "Sassuolo": "Сассуоло", "Venezia": "Венеция", "Frosinone": "Фрозиноне",
+    "Monza": "Монца", "Bayer Leverkusen": "Байер", "RB Leipzig": "РБ Лейпциг",
+    "Eintracht Frankfurt": "Айнтрахт", "VfB Stuttgart": "Штутгарт",
+    "VfL Wolfsburg": "Вольфсбург", "Borussia Mönchengladbach": "Боруссия Мёнхенгладбах",
+    "SC Freiburg": "Фрайбург", "Werder Bremen": "Вердер", "TSG Hoffenheim": "Хоффенхайм",
+    "Mainz": "Майнц", "FC Augsburg": "Аугсбург", "1. FC Union Berlin": "Унион Берлин",
+    "1. FC Cologne": "Кёльн", "Hamburg SV": "Гамбург", "Schalke 04": "Шальке",
+    "Marseille": "Марсель", "Lyon": "Лион", "AS Monaco": "Монако", "Lille": "Лилль",
+    "Nice": "Ницца", "Lens": "Ланс", "Rennes": "Ренн", "Strasbourg": "Страсбур",
+    "Benfica": "Бенфика", "FC Porto": "Порту", "Sporting CP": "Спортинг",
+    "Ajax Amsterdam": "Аякс", "PSV Eindhoven": "ПСВ", "Feyenoord Rotterdam": "Фейеноорд",
+    "Club Brugge": "Брюгге", "Celtic": "Селтик", "Rangers": "Рейнджерс",
+    "Galatasaray": "Галатасарай", "Fenerbahce": "Фенербахче", "Shakhtar Donetsk": "Шахтёр",
+    "Dynamo Kyiv": "Динамо Киев",
+}
+
+
+def club(name):
+    return TOP_TEAMS.get(name) or OTHER_CLUBS.get(name) or name
+
+
+def wiki_name(name):
+    """Ім'я футболіста з російської Вікіпедії або None."""
+    r = requests.get("https://en.wikipedia.org/w/api.php",
+                     params={"action": "query", "format": "json", "titles": name,
+                             "redirects": 1, "prop": "langlinks|description", "lllang": "ru"},
+                     headers={"User-Agent": "FootballNewsBot/1.0 (https://t.me/futlluck)"},
+                     timeout=20)
+    r.raise_for_status()
+    for page in r.json().get("query", {}).get("pages", {}).values():
+        # опис захищає від тезки, який не є футболістом
+        if "football" in page.get("description", "").lower() and page.get("langlinks"):
+            title = re.sub(r"\s*\(.*\)", "", page["langlinks"][0]["*"])
+            last, comma, first = title.partition(", ")
+            return f"{first} {last}" if comma else title
+    return None
+
+
+def russian_name(state, name):
+    """Вікіпедія, потім Gemini, інакше лишаємо як є."""
+    cache = state.setdefault("names", {})
+    if name in cache:
+        return cache[name]
+    result = None
+    try:
+        result = wiki_name(name)
+        if not result and AI_KEY:
+            out = ask_ai("Напиши имя футболиста по-русски, как принято в спортивных СМИ. "
+                         f"Ответь только именем.\n\n{name}").strip(" .*\"\n")
+            if re.fullmatch(r"[А-ЯЁа-яё' \-]{2,40}", out):
+                result = out
+    except Exception as err:
+        print("Ім'я не перекладено:", name, err)
+    if result:
+        cache[name] = result
+    return result or name
+
+
+RECHECK = 90  # секунд: перед постом рахунок перевіряється ще раз (скасування після VAR)
+
+
+def parse_match(league, event):
+    comp = event["competitions"][0]
+    sides = {c["homeAway"]: c for c in comp["competitors"]}
+    status = event["status"]["type"]
+    goals = []
+    for d in comp.get("details", []):
+        if not d.get("scoringPlay") or d.get("shootout"):
+            continue
+        players = d.get("athletesInvolved") or [{}]
+        note = " (автогол)" if d.get("ownGoal") else " (пенальти)" if d.get("penaltyKick") else ""
+        goals.append((d.get("clock", {}).get("displayValue", ""),
+                      players[0].get("displayName", ""), note))
+    return {
+        "id": event["id"],
+        "league": league,
+        "teams": [sides[x]["team"]["displayName"] for x in ("home", "away")],
+        "score": [int(sides[x]["score"]) for x in ("home", "away")],
+        "live": status["state"] == "in",
+        "finished": status["state"] == "post" and bool(status.get("completed")),
+        "goals": goals,
+    }
+
+
+def top_matches(now):
+    """Матчі топ-команд за вчора й сьогодні: {id: матч}."""
+    found = {}
+    dates = f"{now - timedelta(days=1):%Y%m%d}-{now:%Y%m%d}"
+    for slug, league in LEAGUES:
+        try:
+            r = requests.get("https://site.api.espn.com/apis/site/v2/sports/soccer/"
+                             f"{slug}/scoreboard", params={"dates": dates},
+                             headers=UA, timeout=20)
+            r.raise_for_status()
+            for event in r.json().get("events", []):
+                match = parse_match(league, event)
+                if any(team in TOP_TEAMS for team in match["teams"]):
+                    found[match["id"]] = match
+        except Exception as err:
+            print("Рахунок недоступний:", slug, err)
+    return found
+
+
+def complete(match):
+    """Чи збігається список голів із рахунком і чи відомі всі автори."""
+    return (len(match["goals"]) == sum(match["score"])
+            and all(minute and name for minute, name, _ in match["goals"]))
+
+
+def match_event(match, seen):
+    """Що нового в матчі: "goal", "cancel", "final" або None."""
+    score = match["score"]
+    if match["live"]:
+        before = seen["score"] if seen else [0, 0]
+        if score == before or not complete(match):
+            return None  # нічого нового або дані ESPN ще неповні: чекаємо
+        return "cancel" if any(a < b for a, b in zip(score, before)) else "goal"
+    if match["finished"] and seen and not seen["final"]:
+        return "final"
+    return None
+
+
+def match_text(match, kind, names):
+    head = {"goal": "⚽ <b>Гол!</b>", "cancel": "❌ <b>Гол отменён</b>",
+            "final": "🏁 <b>Матч окончен</b>"}[kind]
+    home, away = (html.escape(club(t)) for t in match["teams"])
+    blocks = [head, f"<b>{home} {match['score'][0]}:{match['score'][1]} {away}</b>"]
+    if match["goals"] and complete(match):
+        blocks.append("\n".join(f"{minute} {html.escape(names.get(name, name))}{note}"
+                                for minute, name, note in match["goals"]))
+    if kind != "final":
+        blocks.append(f"⏱ Матч ещё идёт • {match['league']}")
+    blocks.append('<a href="https://t.me/futlluck">Футбол Навсегда ⚽</a>')
+    return "\n\n".join(blocks)
+
+
+def live_scores(state, now):
+    """Голи, скасовані голи та підсумки матчів топ-команд."""
+    seen = state.setdefault("goals", {})
+    matches = top_matches(now)
+    news = []
+    for match in matches.values():
+        kind = match_event(match, seen.get(match["id"]))
+        if kind:
+            news.append((kind, match))
+        elif match["live"] and match["score"] == [0, 0]:
+            seen.setdefault(match["id"], {"score": [0, 0], "final": False})
+    if not news:
+        return
+    time.sleep(RECHECK)
+    again = top_matches(now)
+    for kind, match in news:
+        fresh = again.get(match["id"])
+        if not fresh or fresh["score"] != match["score"]:
+            continue  # рахунок змінився, розберемося наступного разу
+        names = {name: russian_name(state, name) for _, name, _ in fresh["goals"] if name}
+        send("sendMessage", text=match_text(fresh, kind, names), parse_mode="HTML",
+             link_preview_options=json.dumps({"is_disabled": True}))
+        seen[match["id"]] = {"score": fresh["score"], "final": kind == "final"}
+        save_state(state)
+
+
 def save_state(state):
     """Запис через тимчасовий файл: збій не залишить зіпсований state.json."""
     tmp = STATE.with_suffix(".tmp")
@@ -684,6 +872,11 @@ def run_once():
     big = today in BIG_DAYS
     limit = PER_BIG_DAY if big else PER_DAY
     gap = BIG_GAP if big else GAP
+    if not first:
+        try:
+            live_scores(state, now)
+        except Exception as err:
+            print("Голи не відправлено:", str(err).replace(BOT_TOKEN, "***"))
     for reader, source in sources:
         try:
             items = list(reader(source))
@@ -737,7 +930,9 @@ def run_once():
     except Exception as err:
         print("Рубрика не відправлена:", str(err).replace(BOT_TOKEN, "***"))
     state.update(ids=state["ids"][-2000:], titles=state["titles"][-300:],
-                 fails=dict(list(fails.items())[-200:]))
+                 fails=dict(list(fails.items())[-200:]),
+                 goals=dict(list(state.get("goals", {}).items())[-100:]),
+                 names=dict(list(state.get("names", {}).items())[-1000:]))
     save_state(state)
     print("Опубликовано:", sent)
 

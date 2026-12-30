@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install requests beautifulsoup4 feedparser tzdata
+      - run: pip install requests beautifulsoup4 feedparser tzdata pillow
 
       - run: python football_bot.py
         env:

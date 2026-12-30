@@ -34,6 +34,7 @@ TG_CHANNELS = ["myachPRO", "matchpremier", "zhfootballll", "myachrus", "GOAL24Ma
 RSS_FEEDS = [
     "https://www.championat.com/rss/news/football/",
     "https://www.sports.ru/rss/rubric.xml?s=208",
+    "https://www.sport-express.ru/services/materials/news/football/se/",
 ]
 TZ = ZoneInfo("Europe/Kyiv")
 NIGHT_FROM, NIGHT_TO = 24, 8   # пости до 00:00, далі лише головні новини
@@ -179,8 +180,11 @@ def ask_ai(prompt, image=None):
     r.raise_for_status()
     data = r.json()
     try:
-        out = data["candidates"][0]["content"]["parts"]
-    except (KeyError, IndexError):
+        candidate = data["candidates"][0]
+        if candidate.get("finishReason") == "SAFETY":
+            raise RuntimeError("Gemini заблокував відповідь фільтром безпеки")
+        out = candidate["content"]["parts"]
+    except (KeyError, IndexError, TypeError):
         raise RuntimeError(f"Gemini не повернув відповідь: {str(data)[:300]}")
     return "".join(p.get("text", "") for p in out if not p.get("thought")).strip()
 
@@ -482,12 +486,38 @@ def add_watermark(photo):
         return photo
 
 
+def prepare_telegram_photo(content):
+    """Готує JPEG до ліміту Telegram: не більше 10 МБ та  JPEG RGB."""
+    from PIL import Image
+    try:
+        image = Image.open(io.BytesIO(content))
+        image.load()
+        image = image.convert("RGB")
+        # Зменшуємо великі зображення, зберігаючи пропорції.
+        image.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
+        for quality in (90, 82, 74, 65, 55):
+            out = io.BytesIO()
+            image.save(out, "JPEG", quality=quality, optimize=True)
+            data = out.getvalue()
+            if len(data) <= 9_500_000:
+                return data
+        raise RuntimeError("Не вдалося стиснути фото до ліміту Telegram")
+    except Exception as err:
+        raise RuntimeError(f"Помилка підготовки фото: {err}") from err
+
+
 def publish(item):
     from_tg = item["link"].startswith("https://t.me/")
     title, body = rewrite(item)
     if title == "SKIP":
         return False
     caption = build_caption(title, body)
+    # Telegram рахує ліміт підпису в UTF-16, а не в Python-символах.
+    while len(caption.encode("utf-16-le")) // 2 > 1024 and body:
+        body = cut(body, max(0, len(body) - 25))
+        caption = build_caption(title, body)
+    if len(caption.encode("utf-16-le")) // 2 > 1024:
+        raise RuntimeError("Підпис перевищує ліміт Telegram 1024 UTF-16")
     # відео з тг не беремо: водяний знак у ньому перевірити не можемо
     kind = "video" if item.get("video") and not from_tg else "photo"
     content = None
@@ -509,6 +539,7 @@ def publish(item):
         return False
     if kind == "photo":
         content = add_watermark(content)
+        content = prepare_telegram_photo(content)
     name = "news.mp4" if kind == "video" else "news.jpg"
     method = "sendVideo" if kind == "video" else "sendPhoto"
     r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
@@ -516,9 +547,20 @@ def publish(item):
                             "parse_mode": "HTML"},
                       files={kind: (name, content)}, timeout=300)
     if not r.ok:
-        # права бота, токен, ліміт чи збій Telegram: новина не винна, повторимо пізніше
-        temporary = r.status_code in (401, 403, 429) or r.status_code >= 500
-        raise (requests.HTTPError if temporary else RuntimeError)(r.text)
+        # Авторизація/права не виправляться повтором; 429 і 5xx можна повторити.
+        temporary = r.status_code == 429 or r.status_code >= 500
+        exc = requests.HTTPError if temporary else RuntimeError
+        raise exc(f"Telegram HTTP {r.status_code}: {r.text[:1000]}")
+    try:
+        payload = r.json()
+    except ValueError as err:
+        raise requests.RequestException("Telegram повернув не-JSON відповідь") from err
+    if not payload.get("ok"):
+        code = payload.get("error_code", r.status_code)
+        message = payload.get("description", "невідома помилка Telegram")
+        if code == 429 or code >= 500:
+            raise requests.HTTPError(f"Telegram {code}: {message}")
+        raise RuntimeError(f"Telegram {code}: {message}")
     return True
 
 
@@ -564,7 +606,19 @@ def send(method, files=None, **data):
     r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
                       data={"chat_id": CHANNEL_ID, **data}, files=files, timeout=60)
     if not r.ok:
-        raise RuntimeError(r.text)
+        exc = requests.HTTPError if r.status_code == 429 or r.status_code >= 500 else RuntimeError
+        raise exc(f"Telegram HTTP {r.status_code}: {r.text[:1000]}")
+    try:
+        payload = r.json()
+    except ValueError as err:
+        raise requests.RequestException("Telegram повернув не-JSON відповідь") from err
+    if not payload.get("ok"):
+        code = payload.get("error_code", r.status_code)
+        message = payload.get("description", "невідома помилка Telegram")
+        if code == 429 or code >= 500:
+            raise requests.HTTPError(f"Telegram {code}: {message}")
+        raise RuntimeError(f"Telegram {code}: {message}")
+    return payload.get("result")
 
 
 def matches_image(matches, now):
@@ -690,7 +744,7 @@ def extras(state, now):
             else:
                 send("sendMessage", text=text, parse_mode="HTML")
         state["digest"] = today
-    elif need_poll:
+    if need_poll:
         if matches:
             _, _, home, away = matches[0]
             question = f"⚽ Кто победит: {home} — {away}?"
@@ -833,20 +887,28 @@ def top_matches(now):
 
 
 def complete(match):
-    """Чи збігається список голів із рахунком і чи відомі всі автори."""
-    return (len(match["goals"]) == sum(match["score"])
-            and all(minute and name for minute, name, _ in match["goals"]))
+    """Перевіряє наявність мінімально узгоджених даних про голи.
+
+    Автори/хвилини можуть бути відсутні в ESPN, тому вони не блокують
+    фінальний результат або оновлення рахунку.
+    """
+    return len(match.get("score", [])) == 2 and all(
+        isinstance(value, int) and value >= 0 for value in match["score"])
 
 
 def match_event(match, seen):
-    """Що нового в матчі: "goal", "cancel", "final" або None."""
+    """Що нового в матчі: гол/зміна рахунку, скасування або фінал."""
     score = match["score"]
+    if not complete(match):
+        return None
     if match["live"]:
         before = seen["score"] if seen else [0, 0]
-        if score == before or not complete(match):
-            return None  # нічого нового або дані ESPN ще неповні: чекаємо
+        if score == before:
+            return None
+        # Будь-яка зміна рахунку публікується з актуальним рахунком.
+        # Падіння хоча б одного показника означає скасування/корекцію.
         return "cancel" if any(a < b for a, b in zip(score, before)) else "goal"
-    if match["finished"] and seen and not seen["final"]:
+    if match["finished"] and seen and not seen.get("final"):
         return "final"
     return None
 
@@ -856,9 +918,10 @@ def match_text(match, kind, names):
             "final": "🏁 <b>Матч окончен</b>"}[kind]
     home, away = (html.escape(club(t)) for t in match["teams"])
     blocks = [head, f"<b>{home} {match['score'][0]}:{match['score'][1]} {away}</b>"]
-    if match["goals"] and complete(match):
-        blocks.append("\n".join(f"{minute} {html.escape(names.get(name, name))}{note}"
-                                for minute, name, note in match["goals"]))
+    if match["goals"]:
+        details = [f"{minute + ' ' if minute else ''}{html.escape(names.get(name, name) if name else 'Автор не вказаний')}{note}"
+                   for minute, name, note in match["goals"]]
+        blocks.append("\n".join(details))
     if kind != "final":
         blocks.append(f"⏱ Матч ещё идёт • {match['league']}")
     blocks.append('<a href="https://t.me/futlluck">Футбол Навсегда ⚽</a>')
@@ -884,6 +947,8 @@ def live_scores(state, now):
         fresh = again.get(match["id"])
         if not fresh or fresh["score"] != match["score"]:
             continue  # рахунок змінився, розберемося наступного разу
+        if kind == "final" and not fresh["finished"]:
+            continue
         names = {name: russian_name(state, name) for _, name, _ in fresh["goals"] if name}
         send("sendMessage", text=match_text(fresh, kind, names), parse_mode="HTML",
              link_preview_options=json.dumps({"is_disabled": True}))
@@ -892,15 +957,50 @@ def live_scores(state, now):
 
 
 def save_state(state):
-    """Запис через тимчасовий файл: збій не залишить зіпсований state.json."""
+    """Атомарний запис стану з резервною копією попередньої версії."""
     tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+    backup = STATE.with_suffix(".bak")
+    payload = json.dumps(state, ensure_ascii=False)
+    tmp.write_text(payload, "utf-8")
+    previous = None
+    if STATE.exists():
+        try:
+            previous = STATE.read_text("utf-8")
+            json.loads(previous)
+        except (OSError, ValueError, UnicodeError):
+            previous = None
     tmp.replace(STATE)
+    # На першому збереженні резервуємо щойно записаний валідний стан.
+    backup.write_text(previous if previous is not None else payload, "utf-8")
+
+
+def load_state():
+    """Читає стан; за пошкодження основного файлу відновлює .bak."""
+    if not STATE.exists():
+        return {"ids": [], "titles": []}
+    try:
+        data = json.loads(STATE.read_text("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("корінь state.json не є об'єктом")
+    except (OSError, ValueError, UnicodeError) as err:
+        backup = STATE.with_suffix(".bak")
+        try:
+            data = json.loads(backup.read_text("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("резервний файл має неправильний формат")
+            print("Увага: state.json пошкоджений, відновлено state.bak:", err)
+            return data
+        except (OSError, ValueError, UnicodeError):
+            print("Увага: стан пошкоджений, починаємо з порожнього:", err)
+            return {"ids": [], "titles": []}
+    data.setdefault("ids", [])
+    data.setdefault("titles", [])
+    return data
 
 
 def run_once():
     first = not STATE.exists()
-    state = {"ids": [], "titles": []} if first else json.loads(STATE.read_text("utf-8"))
+    state = load_state()
     # без ключа посты из тг не берём, чтобы не копировать их дословно
     sources = [(from_telegram, c) for c in TG_CHANNELS if AI_KEY] + [(from_rss, u) for u in RSS_FEEDS]
     sent = failed = 0

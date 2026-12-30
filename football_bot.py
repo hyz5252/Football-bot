@@ -12,6 +12,7 @@ import difflib
 import html
 import io
 import json
+import math
 import os
 import random
 import re
@@ -192,6 +193,69 @@ def emoji_for(title):
     return next((e for e, words in EMOJI if re.search(words, title.lower())), "⚽")
 
 
+def emblem(size):
+    """Емблема каналу (кубок із зірками в колі), без тексту."""
+    from PIL import Image, ImageDraw
+
+    lilac, light = (191, 162, 255, 255), (227, 216, 255, 255)
+    violet, dark = (105, 85, 217, 255), (55, 40, 160, 255)
+    glow = Image.radial_gradient("L").resize((1024, 1024))
+    back = Image.composite(Image.new("RGBA", (1024, 1024), (34, 20, 96, 255)),
+                           Image.new("RGBA", (1024, 1024), (104, 52, 196, 255)), glow)
+    d = ImageDraw.Draw(back)
+
+    def curve(a, b, c, e, n=40):
+        return [tuple((1 - t) ** 3 * a[i] + 3 * (1 - t) ** 2 * t * b[i]
+                      + 3 * (1 - t) * t ** 2 * c[i] + t ** 3 * e[i] for i in (0, 1))
+                for t in (k / n for k in range(n + 1))]
+
+    def star(x, y, r):
+        points = []
+        for k in range(10):
+            radius = r if k % 2 == 0 else r * 0.4
+            angle = math.radians(36 * k - 90)
+            points.append((x + radius * math.cos(angle), y + radius * math.sin(angle)))
+        return points
+
+    d.ellipse((35, 35, 989, 989), outline=lilac, width=15)
+    left = (curve((310, 297), (200, 285), (205, 390), (240, 440))
+            + curve((240, 440), (275, 500), (320, 535), (395, 545)))
+    for handle in (left, [(1024 - x, y) for x, y in left]):
+        d.line(handle, fill=lilac, width=38, joint="curve")
+    side = curve((303, 250), (310, 470), (370, 600), (512, 630))
+    d.polygon(side + [(1024 - x, y) for x, y in reversed(side)], fill=lilac)
+    d.polygon([(475, 620), (549, 620), (540, 710), (582, 746), (442, 746), (484, 710)],
+              fill=lilac)
+    d.ellipse((457, 625, 567, 665), fill=violet)
+    d.rounded_rectangle((285, 225, 740, 270), 18, fill=light)
+    d.rounded_rectangle((387, 745, 637, 795), 14, fill=light)
+    d.rounded_rectangle((357, 790, 667, 860), 14, fill=violet)
+    d.polygon(star(512, 405, 95), fill=dark)
+    for x, y, r in ((362, 160, 34), (512, 135, 54), (662, 160, 34)):
+        d.polygon(star(x, y, r), fill=lilac)
+
+    mask = Image.new("L", (1024, 1024), 0)
+    ImageDraw.Draw(mask).ellipse((35, 35, 989, 989), fill=255)
+    back.putalpha(mask)
+    return back.resize((size, size), Image.LANCZOS)
+
+
+def add_watermark(photo):
+    """Емблема в правому нижньому куті. Якщо не вийшло, фото без змін."""
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(photo)).convert("RGBA")
+        size = max(48, min(img.size) // 6)
+        pad = size // 5
+        img.alpha_composite(emblem(size), (img.width - size - pad, img.height - size - pad))
+        out = io.BytesIO()
+        img.convert("RGB").save(out, "JPEG", quality=93)
+        return out.getvalue()
+    except Exception as err:
+        print("Водяний знак не додано:", err)
+        return photo
+
+
 def publish(item):
     from_tg = item["link"].startswith("https://t.me/")
     title, body = rewrite(item)
@@ -216,6 +280,8 @@ def publish(item):
             print("Немає фото для заміни, пропущено:", item["link"])
             return False
         content = replacement
+    if kind == "photo" and content:
+        content = add_watermark(content)
     name = "news.mp4" if kind == "video" else "news.jpg"
     method = "sendVideo" if kind == "video" else "sendPhoto"
     r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
@@ -348,13 +414,9 @@ def matches_image(matches, now):
         d.text((230, y + 37), teams, font=font(size, True), fill="white", anchor="lm")
         y += 92
 
-    mark = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    stamp = Image.new("RGBA", (1000, 160), (0, 0, 0, 0))
-    ImageDraw.Draw(stamp).text((500, 80), "ФУТБОЛ НАВСЕГДА", font=font(76, True),
-                               fill=(255, 255, 255, 34), anchor="mm")
-    stamp = stamp.rotate(30, expand=True)
-    mark.alpha_composite(stamp, ((width - stamp.width) // 2, (height - stamp.height) // 2))
-    img.alpha_composite(mark)
+    mark = emblem(620)
+    mark.putalpha(mark.getchannel("A").point(lambda v: v // 8))
+    img.alpha_composite(mark, ((width - 620) // 2, (height - 620) // 2))
     text3d((540, height - 45), "Футбол Навсегда  •  t.me/futlluck", 32, depth=3)
     out = io.BytesIO()
     img.convert("RGB").save(out, "JPEG", quality=93)

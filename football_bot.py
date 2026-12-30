@@ -10,12 +10,13 @@
 import base64
 import difflib
 import html
+import io
 import json
 import os
 import random
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -226,6 +227,184 @@ def publish(item):
     return True
 
 
+# власні рубрики: матчі дня та опитування "хто переможе" (розклад ESPN, без ключа)
+LEAGUES = [("uefa.champions", "Лига чемпионов"), ("eng.1", "АПЛ"), ("esp.1", "Ла Лига"),
+           ("ita.1", "Серия А"), ("ger.1", "Бундеслига"), ("fra.1", "Лига 1"),
+           ("uefa.europa", "Лига Европы")]
+# запасні опитування на дні без матчів
+POLLS = [("Кто сейчас лучший в мире?", ["Мбаппе", "Холанд", "Ямаль", "Другой"]),
+         ("Какая лига самая интересная?", ["АПЛ", "Ла Лига", "Серия А", "Бундеслига"]),
+         ("Что важнее для игрока?", ["Лига чемпионов", "Чемпионат мира", "Золотой мяч"])]
+
+
+def todays_matches(now):
+    """Матчі, що ще не почалися сьогодні за Києвом, і чи відповіли всі джерела."""
+    dates = f"{now - timedelta(days=1):%Y%m%d}-{now:%Y%m%d}"
+    found, complete = [], True
+    for slug, league in LEAGUES:
+        try:
+            r = requests.get("https://site.api.espn.com/apis/site/v2/sports/soccer/"
+                             f"{slug}/scoreboard", params={"dates": dates},
+                             headers=UA, timeout=20)
+            r.raise_for_status()
+            for event in r.json().get("events", []):
+                start = datetime.fromisoformat(
+                    event["date"].replace("Z", "+00:00")).astimezone(TZ)
+                if (event["status"]["type"]["state"] != "pre" or start <= now
+                        or start.date() != now.date()):
+                    continue
+                teams = {c["homeAway"]: c["team"]["displayName"]
+                         for c in event["competitions"][0]["competitors"]}
+                found.append((league, start, teams["home"], teams["away"]))
+        except Exception as err:
+            complete = False
+            print("Розклад недоступний:", slug, err)
+    return found, complete
+
+
+def send(method, files=None, **data):
+    r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+                      data={"chat_id": CHANNEL_ID, **data}, files=files, timeout=60)
+    if not r.ok:
+        raise RuntimeError(r.text)
+
+
+def matches_image(matches, now):
+    """Об'ємна фіолетова таблиця матчів з водяним знаком каналу (JPEG)."""
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+    def font(size, bold=False):
+        name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+        return ImageFont.truetype(name, size)
+
+    lilac, light, violet = (191, 162, 255), (227, 216, 255), (105, 85, 217)
+    width = 1080
+    leagues = len({m[0] for m in matches})
+    rows = leagues * 66 + len(matches) * 92
+    height = max(1080, 450 + rows)
+
+    # фон: світлий центр, темні краї
+    glow = Image.radial_gradient("L").resize((width, height))
+    img = Image.composite(Image.new("RGBA", (width, height), (24, 14, 76, 255)),
+                          Image.new("RGBA", (width, height), (108, 52, 200, 255)), glow)
+
+    def block(box, radius, top, bottom, depth=10):
+        """Об'ємна плашка: тінь, товщина, градієнт і відблиск зверху."""
+        x1, y1, x2, y2 = box
+        shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        ImageDraw.Draw(shadow).rounded_rectangle(
+            (x1 + 6, y1 + depth + 8, x2 + 6, y2 + depth + 8), radius, fill=(8, 0, 30, 150))
+        img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(10)))
+        side = tuple(c // 2 for c in bottom)
+        ImageDraw.Draw(img).rounded_rectangle((x1, y1 + depth, x2, y2 + depth), radius, fill=side)
+        w, h = x2 - x1, y2 - y1
+        ramp = Image.linear_gradient("L").resize((w, h))
+        face = Image.composite(Image.new("RGBA", (w, h), bottom + (255,)),
+                               Image.new("RGBA", (w, h), top + (255,)), ramp)
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius, fill=255)
+        img.paste(face, (x1, y1), mask)
+        ImageDraw.Draw(img).line((x1 + radius, y1 + 2, x2 - radius, y1 + 2), fill=light, width=2)
+
+    def text3d(xy, text, size, fill=(255, 255, 255), anchor="mm", depth=5):
+        d = ImageDraw.Draw(img)
+        for i in range(depth, 0, -1):
+            d.text((xy[0] + i, xy[1] + i), text, font=font(size, True),
+                   fill=(40, 18, 105), anchor=anchor)
+        d.text(xy, text, font=font(size, True), fill=fill, anchor=anchor)
+
+    # кубок угорі
+    d = ImageDraw.Draw(img)
+    for dx, color in ((7, violet), (0, lilac)):
+        d.arc((452 + dx, 62 + dx, 522 + dx, 136 + dx), 90, 270, fill=color, width=12)
+        d.arc((558 + dx, 62 + dx, 628 + dx, 136 + dx), 270, 90, fill=color, width=12)
+        d.pieslice((482 + dx, -10 + dx, 598 + dx, 170 + dx), 0, 180, fill=color)
+        d.rectangle((530 + dx, 165 + dx, 550 + dx, 195 + dx), fill=color)
+    block((472, 62, 608, 82), 8, light, lilac, 5)
+    block((494, 192, 586, 214), 6, light, violet, 7)
+    d = ImageDraw.Draw(img)
+    d.text((540, 120), "★", font=font(52), fill=(55, 40, 160), anchor="mm")
+    for x, y, size in ((470, 38, 30), (540, 30, 46), (610, 38, 30)):
+        d.text((x, y), "★", font=font(size), fill=lilac, anchor="mm")
+
+    text3d((540, 285), "МАТЧИ ДНЯ", 76, depth=7)
+    d = ImageDraw.Draw(img)
+    d.text((540, 350), f"{now:%d.%m.%Y}  •  время киевское", font=font(30),
+           fill=light, anchor="mm")
+
+    y, last = 385 + (height - 480 - rows) // 2, None
+    for league, start, home, away in matches:
+        if league != last:
+            text3d((50, y + 30), league.upper(), 34, light, "lm", 3)
+            y, last = y + 66, league
+        block((40, y, width - 46, y + 74), 20, (100, 72, 190), (62, 40, 145))
+        block((56, y + 10, 196, y + 62), 14, light, lilac, 5)
+        d = ImageDraw.Draw(img)
+        d.text((126, y + 36), f"{start:%H:%M}", font=font(32, True),
+               fill=(40, 22, 110), anchor="mm")
+        teams, size = f"{home} — {away}", 34
+        while size > 18 and font(size, True).getlength(teams) > 770:
+            size -= 2
+        d.text((230, y + 37), teams, font=font(size, True), fill="white", anchor="lm")
+        y += 92
+
+    mark = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    stamp = Image.new("RGBA", (1000, 160), (0, 0, 0, 0))
+    ImageDraw.Draw(stamp).text((500, 80), "ФУТБОЛ НАВСЕГДА", font=font(76, True),
+                               fill=(255, 255, 255, 34), anchor="mm")
+    stamp = stamp.rotate(30, expand=True)
+    mark.alpha_composite(stamp, ((width - stamp.width) // 2, (height - stamp.height) // 2))
+    img.alpha_composite(mark)
+    text3d((540, height - 45), "Футбол Навсегда  •  t.me/futlluck", 32, depth=3)
+    out = io.BytesIO()
+    img.convert("RGB").save(out, "JPEG", quality=93)
+    return out.getvalue()
+
+
+def extras(state, now):
+    """Раз на день: добірка матчів (з 10:00) та опитування (з 12:00)."""
+    today = f"{now:%Y-%m-%d}"
+    need_digest = state.get("digest") != today and 10 <= now.hour < 22
+    need_poll = state.get("poll") != today and 12 <= now.hour < 22
+    if not (need_digest or need_poll):
+        return
+    matches, complete = todays_matches(now)
+    if not matches and not complete:
+        return  # спробуємо при наступному запуску
+    if need_digest:
+        if matches:
+            lines, last = ["📅 <b>Матчи дня</b> (время киевское)"], None
+            for league, start, home, away in matches[:12]:
+                if league != last:
+                    lines.append(f"\n<b>{league}</b>")
+                    last = league
+                lines.append(f"{start:%H:%M}  {html.escape(home)} — {html.escape(away)}")
+            lines.append('\n<a href="https://t.me/futlluck">Футбол Навсегда ⚽</a>')
+            text, photo = "\n".join(lines), None
+            try:
+                photo = matches_image(matches[:12], now)
+            except Exception as err:  # без картинки відправимо текстом
+                print("Таблицю не намальовано:", err)
+            if photo:
+                send("sendPhoto", files={"photo": ("matches.jpg", photo)},
+                     caption='📅 <b>Матчи дня</b>\n\n'
+                             '<a href="https://t.me/futlluck">Футбол Навсегда ⚽</a>',
+                     parse_mode="HTML")
+            else:
+                send("sendMessage", text=text, parse_mode="HTML")
+        state["digest"] = today
+    elif need_poll:
+        if matches:
+            _, _, home, away = matches[0]
+            question, options = f"Кто победит: {home} — {away}?", [home, "Ничья", away]
+        else:
+            question, options = POLLS[now.toordinal() % len(POLLS)]
+        send("sendPoll", question=question,
+             options=json.dumps([{"text": o} for o in options], ensure_ascii=False))
+        state["poll"] = today
+    STATE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
+
+
 def run_once():
     first = not STATE.exists()
     state = {"ids": [], "titles": []} if first else json.loads(STATE.read_text("utf-8"))
@@ -280,6 +459,10 @@ def run_once():
                     continue
             state["ids"].append(item["id"])
             state["titles"].append(title)
+    try:
+        extras(state, now)
+    except Exception as err:
+        print("Рубрика не відправлена:", str(err).replace(BOT_TOKEN, "***"))
     state.update(ids=state["ids"][-2000:], titles=state["titles"][-300:])
     STATE.write_text(json.dumps(state, ensure_ascii=False), "utf-8")
     print("Опубликовано:", sent)

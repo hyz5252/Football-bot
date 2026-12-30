@@ -4,7 +4,7 @@
 Переменные окружения:
   BOT_TOKEN          токен от @BotFather
   CHANNEL_ID         например @my_football_channel
-  ANTHROPIC_API_KEY  необязательно: перевод и пересказ на русском
+  GEMINI_API_KEY     необязательно: пересказ и тг-каналы (бесплатный тариф Google)
 Запуск:     python football_bot.py
 """
 import base64
@@ -44,7 +44,8 @@ STATE = Path(__file__).with_name("state.json")
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
-AI_KEY = os.getenv("ANTHROPIC_API_KEY")
+AI_KEY = os.getenv("GEMINI_API_KEY")
+AI_MODEL = "gemini-3.5-flash-lite"
 UA = {"User-Agent": "Mozilla/5.0"}
 
 
@@ -93,17 +94,30 @@ def og_image(url):
     return tag.get("content") if tag else None
 
 
+def ask_ai(prompt, image=None):
+    """Запит до Gemini: текст і, за потреби, картинка."""
+    parts = [{"text": prompt}]
+    if image:
+        parts.append({"inline_data": {"mime_type": "image/jpeg",
+                                      "data": base64.b64encode(image).decode()}})
+    time.sleep(5)  # щоб не впертися в ліміт безкоштовного тарифу
+    r = requests.post(
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{AI_MODEL}:generateContent",
+        headers={"x-goog-api-key": AI_KEY},
+        json={"contents": [{"parts": parts}]},
+        timeout=60,
+    )
+    r.raise_for_status()
+    out = r.json()["candidates"][0]["content"]["parts"]
+    return "".join(p.get("text", "") for p in out if not p.get("thought")).strip()
+
+
 def rewrite(item):
     """Возвращает (заголовок, текст)."""
     if not AI_KEY:
         return item["title"], item["text"].removeprefix(item["title"]).strip()[:300]
-    r = requests.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"},
-        json={
-            "model": "claude-haiku-5-5",
-            "max_tokens": 600,
-            "messages": [{"role": "user", "content":
+    out = ask_ai(
                 "Ты ведёшь футбольный канал. Напиши свой пост по фактам из новости: "
                 "живо, по-болельщицки, с новым заголовком и другим порядком мыслей. "
                 "Не копируй фразы оригинала (имена и цифры сохраняй точно). "
@@ -111,60 +125,29 @@ def rewrite(item):
                 "без упоминаний других каналов, ничего не выдумывай. "
                 "Если это реклама, ставки, розыгрыш, опрос или не новость, "
                 "ответь одним словом SKIP.\n\n"
-                f"{item['title']}\n{item['text']}"}],
-        },
-        timeout=60,
-    )
-    r.raise_for_status()
-    out = "".join(b.get("text", "") for b in r.json()["content"]).strip()
+                f"{item['title']}\n{item['text']}")
     title, _, body = out.partition("\n")
     return title, body.strip()
 
 
 def has_watermark(image):
-    """True, якщо на фото є водяний знак каналу або сторінки (перевіряє Claude)."""
-    r = requests.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"},
-        json={
-            "model": "claude-haiku-5-5",
-            "max_tokens": 300,
-            "messages": [{"role": "user", "content": [
-                {"type": "image", "source": {
-                    "type": "base64", "media_type": "image/jpeg",
-                    "data": base64.b64encode(image).decode()}},
-                {"type": "text", "text":
+    """True, якщо на фото є водяний знак каналу або сторінки (перевіряє Gemini)."""
+    out = ask_ai(
                     "Есть ли на картинке водяной знак, логотип, название или @ник "
                     "телеграм-канала, паблика или блога? Проверь углы и центр, "
                     "включая полупрозрачные надписи. Эмблемы клубов, реклама на "
-                    "форме и стадионе не считаются. Ответь одним словом: YES или NO."},
-            ]}],
-        },
-        timeout=60,
-    )
-    r.raise_for_status()
-    out = "".join(b.get("text", "") for b in r.json()["content"])
+                    "форме и стадионе не считаются. Ответь одним словом: YES или NO.",
+        image)
     # все, крім чіткого NO, вважаємо водяним знаком
-    return not out.strip().upper().startswith("NO")
+    return not out.upper().startswith("NO")
 
 
 def find_photo(title, body):
     """Шукає вільне фото на Wikimedia Commons. Тільки CC0 і суспільне надбання: підпис не потрібен."""
-    r = requests.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"},
-        json={
-            "model": "claude-haiku-5-5",
-            "max_tokens": 300,
-            "messages": [{"role": "user", "content":
+    name = ask_ai(
                 "Кто главный герой новости: футболист, тренер или клуб? Ответь только "
                 "его именем по-английски, как в Википедии. Если такого нет, ответь "
-                f"NONE.\n\n{title}\n{body}"}],
-        },
-        timeout=60,
-    )
-    r.raise_for_status()
-    name = "".join(b.get("text", "") for b in r.json()["content"]).strip()
+                f"NONE.\n\n{title}\n{body}")
     if not name or name.upper() == "NONE":
         return None
     agent = {"User-Agent": "FootballNewsBot/1.0 (https://t.me/futlluck)"}

@@ -6,8 +6,10 @@
   CHANNEL_ID         например @my_football_channel
   GEMINI_API_KEY     необязательно: пересказ и тг-каналы (бесплатный тариф Google)
 Запуск:     python football_bot.py
+Перевірка:  CHECK=1 python football_bot.py   (нічого не публікує)
 """
 import base64
+import calendar
 import difflib
 import html
 import io
@@ -16,6 +18,7 @@ import math
 import os
 import random
 import re
+import sys
 import time
 import unicodedata
 from datetime import datetime, timedelta
@@ -51,6 +54,14 @@ URGENT = re.compile("|".join([
     r"\bзаверш\w+ карьеру\b",
     r"\b(?:отправ\w+ в отставку|уволен\w*)\b",
 ]))
+MAX_AGE = 12 * 3600  # старіші новини вже не публікуємо
+# смерть і трагедії: стриманий пост без веселих емодзі
+TRAGEDY = re.compile(r"\bгибел|\bпогиб|\bсмерт|\bскончал|\bум(?:ер|ерла|ерли)\b|"
+                     r"соболезнован|\bтрагед|\bтраур|\bпохорон|без вести|поиск\w* (?:пропавш|вратар|футболист)")
+# "«Клуб» — «Клуб»: ..." це поточні події матчу: до публікації вони застарівають
+# (голи по ходу гри бот бере напряму з ESPN)
+MATCH_PREFIX = re.compile(r"^«[^»]+» [—–-] «[^»]+»:\s*")
+RESULT_WORDS = re.compile(r"результат|обыграл|победил|разгромил|вничью|итог|заверш", re.IGNORECASE)
 GAP = 2 * 3600      # пауза между обычными постами
 BIG_GAP = 30 * 60   # пауза в большой день
 STATE = Path(__file__).with_name("state.json")
@@ -77,6 +88,21 @@ def normalize(title):
     return " ".join(re.sub(r"[^\w\s]", " ", title.lower()).split())
 
 
+def is_live_update(title):
+    return bool(MATCH_PREFIX.match(title)) and not RESULT_WORDS.search(title)
+
+
+def is_duplicate(title, old):
+    """Та сама новина? Різні клуби, числа чи події означають, що ні."""
+    title, old = title.lower(), old.lower()
+    for pattern in (r"«([^»]+)»", r"\d+"):
+        a, b = set(re.findall(pattern, title)), set(re.findall(pattern, old))
+        if a and b and not (a <= b or b <= a):
+            return False
+    a, b = (normalize(MATCH_PREFIX.sub("", t)) for t in (title, old))
+    return bool(a) and difflib.SequenceMatcher(None, a, b).ratio() > 0.65
+
+
 def from_telegram(channel):
     r = requests.get(f"https://t.me/s/{channel}", headers=UA, timeout=20)
     r.raise_for_status()
@@ -96,7 +122,9 @@ def from_telegram(channel):
         text = "\n".join(line for line in lines if line)
         if not text:
             continue
+        stamp = msg.select_one("time[datetime]")
         yield {
+            "date": datetime.fromisoformat(stamp["datetime"]).timestamp() if stamp else None,
             "id": msg.get("data-post"),
             "title": headline(text),
             "text": text,
@@ -115,7 +143,9 @@ def from_rss(url):
         media = list(e.get("enclosures", [])) + list(e.get("media_content", []))
         photo = next((m.get("href") or m.get("url") for m in media
                       if m.get("type", "image").startswith("image")), None)
+        stamp = e.get("published_parsed")
         yield {
+            "date": calendar.timegm(stamp) if stamp else None,
             "id": e.link,
             "title": clean(e.title),
             "text": clean(e.get("summary")),
@@ -173,7 +203,8 @@ def rewrite(item):
                 "из своих знаний, кто где играет или кого тренирует: они устарели. "
                 "Если это реклама, ставки, розыгрыш, опрос, не новость или "
                 "промежуточный счёт незаконченного матча, "
-                "ответь одним словом SKIP.\n\n"
+                "ответь одним словом SKIP. "
+                "О смерти или трагедии пиши сдержанно, уважительно и без эмодзи.\n\n"
                 f"{item['title']}\n{item['text']}")
     out = out.replace("**", "").strip()
     if re.match(r"\W*SKIP\b", out, re.IGNORECASE):
@@ -250,6 +281,7 @@ def find_photo(title, body):
 
 # Емодзі за темами: (слова для пошуку, варіанти). Конкретніші теми стоять вище.
 THEMES = [(words, icons.split()) for words, icons in [
+    (r"\bничь|не выявили победител|разошлись миром", "🤝 😐 ⚖️"),
     (r"\bтравм|\bповрежден|\bперелом|\bоперац|\bлазарет|\bвыбыл", "🚑 🩹 🤕 🏥"),
     (r"\bзаверш\w+ (?:свою )?карьер", "👋 🥹 🫡 🕊️"),
     (r"\bувол|\bотставк|покин\w+ пост", "🚪 📉 ⛔ 🧳"),
@@ -264,7 +296,6 @@ THEMES = [(words, icons.split()) for words, icons in [
     (r"\bдерби|\bкласико|\bпротивостоян", "⚔️ 🌶️ 🧨"),
     (r"\bпоражени|\bпроигр|\bуступил|\bвылет|\bпровал", "💔 😔 🥶 😤"),
     (r"\bпобед|\bобыграл|\bразгром|\bвыигр", "💪 🎉 🙌 😎"),
-    (r"\bничь", "🤝 😐 ⚖️"),
     (r"\bлиг\w+ чемпионов|\bлч\b", "⭐ 🌟 💫"),
     (r"\bсборн|\bчм\b|чемпионат\w* мира", "🌍 🌎 🌏"),
     (r"\bкуб(?:ок|ка|ке|ку|ком|ки|ков)\b|\bчемпион|\bтрофе|\bтитул|\bфинал", "🏆 🥇 👑 🏅"),
@@ -311,6 +342,11 @@ def strip_emoji(text):
     while text and (is_emoji(text[0]) or text[0] in "\ufe0f\u200d "):
         text = text[1:]
     return text
+
+
+def strip_all_emoji(text):
+    kept = "".join(c for c in text if not (is_emoji(c) or c in "\ufe0f\u200d"))
+    return " ".join(kept.split())
 
 
 def paragraphs(body):
@@ -360,6 +396,11 @@ def build_caption(title, body, layout=None):
     icon = ""
     if not (title and is_emoji(title[0])):
         icon = pick_emoji(title, used) + " "
+    if TRAGEDY.search(f"{title} {body}".lower()):
+        calm = [strip_all_emoji(x) for x in [title] + parts]
+        blocks = [f"🕊️ <b>{html.escape(calm[0])}</b>"] + [html.escape(x) for x in calm[1:]]
+        blocks.append('<a href="https://t.me/futlluck">Футбол Навсегда ⚽</a>')
+        return "\n\n".join(blocks)
     blocks = [f"{icon}<b>{html.escape(title)}</b>"]
     if not layout:
         short = sum(map(len, parts)) <= SOLID_LIMIT
@@ -886,10 +927,13 @@ def run_once():
         for item in reversed(items):  # сначала свежие
             if item["id"] in state["ids"]:
                 continue
-            title = normalize(item["title"])
-            duplicate = bool(title) and any(
-                difflib.SequenceMatcher(None, title, normalize(t)).ratio() > 0.65
-                for t in state["titles"])
+            title = item["title"]
+            old = item.get("date") and time.time() - item["date"] > MAX_AGE
+            if old or is_live_update(title):
+                state["ids"].append(item["id"])
+                continue
+            duplicate = any(is_duplicate(title, t) for t in state["titles"])
+            skipped = False
             if not first and not duplicate:
                 urgent = bool(URGENT.search(f'{title}\n{item["text"].lower()}'))
                 cap = limit + (EXTRA_URGENT if urgent else 0)
@@ -911,6 +955,8 @@ def run_once():
                         saved = dict(state, ids=state["ids"] + [item["id"]],
                                      titles=state["titles"] + [title])
                         save_state(saved)
+                    else:
+                        skipped = True  # реклама тощо: не заважає схожим новинам
                     time.sleep(5)
                 except Exception as err:
                     print("Не отправлено:", item["link"],
@@ -924,7 +970,8 @@ def run_once():
                         continue
             fails.pop(item["id"], None)
             state["ids"].append(item["id"])
-            state["titles"].append(title)
+            if not skipped:
+                state["titles"].append(title)
     try:
         extras(state, now)
     except Exception as err:
@@ -937,8 +984,120 @@ def run_once():
     print("Опубликовано:", sent)
 
 
+def check():
+    """Перевіряє всі джерела й ключі. Нічого не публікує і не міняє state.json."""
+    bad = []
+
+    def step(name, func):
+        try:
+            print("✅", name, "-", func(), flush=True)
+        except Exception as err:
+            bad.append(name)
+            print("❌", name, "-", str(err).replace(BOT_TOKEN, "***")[:300], flush=True)
+
+    def source(reader, arg):
+        items = list(reader(arg))
+        if not items:
+            raise RuntimeError("новин не знайдено")
+        last = items[-1]
+        if not last["photo"] and not last.get("video"):
+            last["photo"] = og_image(last["link"])
+        photo = "є" if last["photo"] or last.get("video") else "НЕМАЄ"
+        dated = "є" if last["date"] else "НЕМАЄ"
+        return f"{len(items)} новин; фото {photo}; дата {dated}; {last['title'][:80]}"
+
+    def schedule():
+        found, complete = todays_matches(datetime.now(TZ))
+        if not complete:
+            raise RuntimeError("не всі ліги відповіли")
+        return f"матчів сьогодні попереду: {len(found)}"
+
+    def scores():
+        matches = top_matches(datetime.now(TZ))
+        played = [m for m in matches.values() if sum(m["score"])]
+        broken = [m["teams"] for m in played if not complete(m)]
+        if broken:
+            raise RuntimeError(f"голи не сходяться з рахунком: {broken[:3]}")
+        for m in played[-2:]:
+            names = {name: russian_name({}, name) for _, name, _ in m["goals"]}
+            print(match_text(m, "final", names))
+        return f"матчів топ-клубів: {len(matches)}, з голами: {len(played)}"
+
+    def wikipedia():
+        name = wiki_name("John McGinn")
+        if not name:
+            raise RuntimeError("ім'я не знайдено")
+        return name
+
+    def commons():
+        r = requests.get("https://commons.wikimedia.org/w/api.php",
+                         params={"action": "query", "format": "json", "list": "search",
+                                 "srsearch": "Mohamed Salah", "srnamespace": 6},
+                         headers={"User-Agent": "FootballNewsBot/1.0 (https://t.me/futlluck)"},
+                         timeout=30)
+        r.raise_for_status()
+        return f"знайдено файлів: {len(r.json()['query']['search'])}"
+
+    def sample_post():
+        item = list(from_rss(RSS_FEEDS[0]))[-1]
+        title, body = rewrite(item)
+        if title == "SKIP":
+            return f"ШІ пропустив новину: {item['title'][:80]}"
+        print(f"--- ОРИГІНАЛ: {item['title']}\n{item['text']}\n--- ПОСТ:")
+        print(build_caption(title, body))
+        return "пост складено (порівняйте з оригіналом)"
+
+    def watermark():
+        item = [i for i in from_rss(RSS_FEEDS[0]) if i["photo"]][-1]
+        image = requests.get(item["photo"], headers=UA, timeout=60)
+        image.raise_for_status()
+        found = has_watermark(image.content)
+        return f"чужий водяний знак: {'є' if found else 'немає'} ({item['photo']})"
+
+    def telegram():
+        api = f"https://api.telegram.org/bot{BOT_TOKEN}"
+        me = requests.get(f"{api}/getMe", timeout=20).json()
+        if not me.get("ok"):
+            raise RuntimeError(f"BOT_TOKEN: {me.get('description')}")
+        member = requests.get(f"{api}/getChatMember", timeout=20,
+                              params={"chat_id": CHANNEL_ID,
+                                      "user_id": me["result"]["id"]}).json()
+        rights = member.get("result", {})
+        if not (rights.get("status") == "administrator" and rights.get("can_post_messages")):
+            raise RuntimeError(f"бот не може постити: {member.get('description') or rights}")
+        return f"@{me['result']['username']} може постити"
+
+    def pictures():
+        now = datetime.now(TZ)
+        table = matches_image([("АПЛ", now, "Арсенал", "Челси")], now)
+        if add_watermark(table) == table:
+            raise RuntimeError("водяний знак не додається")
+        return "таблиця матчів і емблема малюються"
+
+    step("Telegram: бот і права", telegram)
+    for channel in TG_CHANNELS:
+        step(f"Канал {channel}", lambda c=channel: source(from_telegram, c))
+    for url in RSS_FEEDS:
+        step(f"RSS {url.split('/')[2]}", lambda u=url: source(from_rss, u))
+    step("ESPN: розклад", schedule)
+    step("ESPN: рахунки й автори голів", scores)
+    step("Вікіпедія: імена", wikipedia)
+    step("Wikimedia: фото", commons)
+    step("Картинки", pictures)
+    if AI_KEY:
+        step("Gemini: пробний пост", sample_post)
+        step("Gemini: водяні знаки", watermark)
+    else:
+        bad.append("GEMINI_API_KEY")
+        print("❌ GEMINI_API_KEY не задано: тг-канали не читаються")
+    print("УСЕ ПРАЦЮЄ" if not bad else f"ПРОБЛЕМИ: {', '.join(bad)}")
+    return not bad
+
+
 if __name__ == "__main__":
-    if os.getenv("ONCE"):  # для GitHub Actions: один прохід і вихід
+    if os.getenv("CHECK"):
+        sys.exit(0 if check() else 1)
+    elif os.getenv("ONCE"):  # для GitHub Actions: один прохід і вихід
         run_once()
     else:
         while True:
